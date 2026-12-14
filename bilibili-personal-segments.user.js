@@ -5,8 +5,8 @@
 // @supportURL   https://github.com/Noctyn/bilibili-personal-segments/issues
 // @updateURL    https://raw.githubusercontent.com/Noctyn/bilibili-personal-segments/main/bilibili-personal-segments.user.js
 // @downloadURL  https://raw.githubusercontent.com/Noctyn/bilibili-personal-segments/main/bilibili-personal-segments.user.js
-// @version      1.1.0
-// @description  1:1 还原 B 站官方分段章节样式，为单个视频上传/管理个人 JSON 分段进度条，支持官方风格分段进度条、悬浮预览标题、左下角悬浮章节菜单、右侧栏「章节」卡片及多P独立存储
+// @version      1.2.0
+// @description  1:1 还原 B 站官方分段章节样式，为单个视频上传/管理个人 JSON 分段进度条，支持导出/二次编辑视频自带官方分段、悬浮预览标题、左下角悬浮章节菜单、右侧栏「章节」卡片及多P独立存储
 // @author       Noctyn
 // @license      MIT
 // @match        https://www.bilibili.com/video/*
@@ -634,30 +634,54 @@
         return null;
     }
 
-    function buildExportJson(identity, title, segments) {
-        return JSON.stringify(
-            {
-                bvid: identity ? identity.bvid : '',
-                page: identity ? identity.page : 1,
-                title: title || '',
-                segments: segments.map((s) => {
-                    const out = {
-                        from: Number(s.from.toFixed(2)),
-                        time: formatSeconds(s.from),
-                        title: s.title
-                    };
-                    if (Number.isFinite(s.to)) {
-                        out.to = Number(s.to.toFixed(2));
-                    }
-                    if (s.desc) out.desc = s.desc;
-                    if (s.color) out.color = s.color;
-                    if (s.imgUrl) out.imgUrl = s.imgUrl;
-                    return out;
-                })
-            },
-            null,
-            2
-        );
+    function buildExportJson(identity, title, segments, extraMeta = null) {
+        const payload = {
+            bvid: identity ? identity.bvid : '',
+            page: identity ? identity.page : 1,
+            title: title || ''
+        };
+        if (extraMeta && typeof extraMeta === 'object') {
+            Object.assign(payload, extraMeta);
+        }
+        payload.segments = segments.map((s) => {
+            const out = {
+                from: Number(s.from.toFixed(2)),
+                time: formatSeconds(s.from),
+                title: s.title
+            };
+            if (Number.isFinite(s.to)) {
+                out.to = Number(s.to.toFixed(2));
+            }
+            if (s.desc) out.desc = s.desc;
+            if (s.color) out.color = s.color;
+            if (s.imgUrl) out.imgUrl = s.imgUrl;
+            return out;
+        });
+        return JSON.stringify(payload, null, 2);
+    }
+
+    function normalizeOfficialViewPoints(viewPoints) {
+        if (!Array.isArray(viewPoints) || viewPoints.length === 0) return [];
+        const chapterPoints = viewPoints.filter((p) => p && Number(p.type) === 2);
+        const source = chapterPoints.length > 0 ? chapterPoints : viewPoints;
+        const result = [];
+
+        for (const p of source) {
+            if (!p || typeof p !== 'object') continue;
+            const fromSec = parseTimeToSeconds(p.from);
+            const title = typeof p.content === 'string' ? p.content.trim() : '';
+            if (fromSec === null || !title) continue;
+
+            const toSec = parseTimeToSeconds(p.to);
+            const imgUrl = sanitizeImageUrl(p.imgUrl || p.img_url || '');
+            const seg = { from: fromSec, title };
+            if (toSec !== null && toSec > fromSec) seg.to = toSec;
+            if (imgUrl) seg.imgUrl = imgUrl;
+            result.push(seg);
+        }
+
+        result.sort((a, b) => a.from - b.from);
+        return result;
     }
 
     function buildSampleJson(identity, videoTitle, duration) {
@@ -1353,6 +1377,7 @@
             this.sidebarOpen = false;
             this.menuPinned = false;
             this.hoverCloseTimer = null;
+            this.officialCache = new Map(); // videoKey -> normalized official segments[]
 
             // Player DOM refs
             this.playerContainer = null;
@@ -1432,7 +1457,8 @@
             GM_registerMenuCommand('📂 上传 / 管理当前视频个人分段 (JSON)', () => this.openModal('import'));
             GM_registerMenuCommand('📑 查看已保存的视频分段列表', () => this.openModal('saved'));
             GM_registerMenuCommand('🔄 开关当前视频个人分段', () => this.toggleCurrentEnabled());
-            GM_registerMenuCommand('⬇ 导出当前视频分段 JSON', () => this.exportCurrentJson());
+            GM_registerMenuCommand('⬇ 导出当前个人分段 JSON', () => this.exportCurrentJson());
+            GM_registerMenuCommand('📤 导出视频自带官方分段 JSON', () => this.exportOfficialJson());
         }
 
         bindGlobalListeners() {
@@ -2375,6 +2401,141 @@
         }
 
         // =====================================================================
+        // Official Bilibili Segments Detection & Extraction (API + DOM fallback)
+        // =====================================================================
+        extractOfficialSegmentsFromDom() {
+            const duration = this.getVideoDuration();
+            const mapByFrom = new Map();
+
+            // 1. Native in-player dropdown items (always mounted when official chapters exist, even if hidden by CSS)
+            const menuItems = document.querySelectorAll(
+                '.bpx-player-ctrl-viewpoint:not(.bps-viewpoint-ctrl) .bpx-player-ctrl-viewpoint-menu-item'
+            );
+            for (const li of menuItems) {
+                const fromSec = parseTimeToSeconds(li.getAttribute('data-time'));
+                const contentEl = li.querySelector('.bpx-player-ctrl-viewpoint-menu-item-content');
+                const title = (contentEl ? contentEl.textContent : li.textContent || '').trim();
+                if (fromSec === null || !title) continue;
+                mapByFrom.set(fromSec, { from: fromSec, title });
+            }
+
+            // 2. Native right-sidebar card items (if mounted, also provides exact end time & cover imgUrl)
+            const sidebarItems = document.querySelectorAll(
+                '.bpx-player-viewpoint:not(.bps-sidebar-viewpoint) .bpx-player-viewpoint-menu-item'
+            );
+            for (const li of sidebarItems) {
+                const fromSec = parseTimeToSeconds(li.getAttribute('data-from'));
+                const contentEl = li.querySelector('.bpx-player-viewpoint-menu-item-content');
+                const title = (contentEl ? contentEl.textContent : '').trim();
+                if (fromSec === null || !title) continue;
+
+                const seg = mapByFrom.get(fromSec) || { from: fromSec, title };
+                seg.title = title;
+
+                const timeEl = li.querySelector('.bpx-player-viewpoint-menu-item-time');
+                if (timeEl && timeEl.textContent) {
+                    const rangeParts = timeEl.textContent.trim().split('-');
+                    if (rangeParts.length === 2) {
+                        const toSec = parseTimeToSeconds(rangeParts[1]);
+                        if (toSec !== null && toSec > fromSec) seg.to = toSec;
+                    }
+                }
+
+                const imgEl = li.querySelector('.bpx-player-viewpoint-menu-item-cover img');
+                if (imgEl) {
+                    const safeImg = sanitizeImageUrl(imgEl.getAttribute('src') || imgEl.src || '');
+                    if (safeImg) seg.imgUrl = safeImg;
+                }
+                mapByFrom.set(fromSec, seg);
+            }
+
+            const list = [...mapByFrom.values()].sort((a, b) => a.from - b.from);
+            for (let i = 0; i < list.length; i++) {
+                if (!Number.isFinite(list[i].to)) {
+                    const nextFrom = i + 1 < list.length ? list[i + 1].from : duration;
+                    if (Number.isFinite(nextFrom) && nextFrom > list[i].from) {
+                        list[i].to = nextFrom;
+                    }
+                }
+            }
+            return list;
+        }
+
+        hasOfficialSegmentsInDom() {
+            return this.extractOfficialSegmentsFromDom().length > 0;
+        }
+
+        async fetchOfficialSegments() {
+            if (!this.identity) return [];
+            const cacheKey = this.identity.key;
+            if (this.officialCache.has(cacheKey)) {
+                return this.officialCache.get(cacheKey);
+            }
+
+            // Try official Bilibili same-site API first for full metadata (exact from/to + cover imgUrl)
+            if (typeof fetch === 'function' && /^BV[0-9A-Za-z]+$/.test(this.identity.bvid || '')) {
+                try {
+                    const bvid = encodeURIComponent(this.identity.bvid);
+                    const viewResp = await fetch(`https://api.bilibili.com/x/web-interface/view?bvid=${bvid}`, {
+                        credentials: 'include'
+                    });
+                    if (viewResp.ok) {
+                        const viewJson = await viewResp.json();
+                        if (viewJson && viewJson.code === 0 && viewJson.data) {
+                            const pages = Array.isArray(viewJson.data.pages) ? viewJson.data.pages : [];
+                            const matchedPage =
+                                pages.find((p) => Number(p.page) === this.identity.page) ||
+                                pages[this.identity.page - 1];
+                            const cid = matchedPage?.cid || viewJson.data.cid;
+                            if (cid) {
+                                const playerResp = await fetch(
+                                    `https://api.bilibili.com/x/player/v2?bvid=${bvid}&cid=${encodeURIComponent(String(cid))}`,
+                                    { credentials: 'include' }
+                                );
+                                if (playerResp.ok) {
+                                    const playerJson = await playerResp.json();
+                                    const normalized = normalizeOfficialViewPoints(playerJson?.data?.view_points);
+                                    if (normalized.length > 0) {
+                                        this.officialCache.set(cacheKey, normalized);
+                                        return normalized;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } catch (err) {
+                    console.warn('[BPS] Official viewpoints API fetch failed, falling back to DOM:', err);
+                }
+            }
+
+            // Fallback to native DOM extraction (instant, works for bangumi/cheese/offline)
+            const domSegments = this.extractOfficialSegmentsFromDom();
+            if (domSegments.length > 0) {
+                this.officialCache.set(cacheKey, domSegments);
+            }
+            return domSegments;
+        }
+
+        async exportOfficialJson() {
+            if (!this.identity) {
+                showToast('未识别到当前视频');
+                return false;
+            }
+            const segments = await this.fetchOfficialSegments();
+            if (!segments.length) {
+                showToast('当前视频没有检测到自带官方分段');
+                return false;
+            }
+            const content = buildExportJson(this.identity, getCurrentVideoTitle(), segments, {
+                source: 'bilibili-official'
+            });
+            const safeName = `${this.identity.bvid}${this.identity.page > 1 ? `_p${this.identity.page}` : ''}_official_segments.json`;
+            downloadTextFile(safeName, content);
+            showToast(`已导出官方分段 JSON（共 ${segments.length} 段）：${safeName}`);
+            return true;
+        }
+
+        // =====================================================================
         // Actions: Save / Toggle / Delete / Export
         // =====================================================================
         async saveSegmentsForCurrentVideo(segments) {
@@ -2701,7 +2862,39 @@
                     ]
                 );
 
+                const officialDomList = this.extractOfficialSegmentsFromDom();
+                const hasOfficial = officialDomList.length > 0;
+
                 const toolbar = el('div', { className: 'bps-toolbar' }, [
+                    hasOfficial
+                        ? el('button', {
+                            type: 'button',
+                            className: 'bps-btn',
+                            text: `载入官方分段 (${officialDomList.length}段)`,
+                            title: '读取当前视频自带的官方分段到编辑器中，方便二次修改',
+                            onClick: async () => {
+                                const segs = await this.fetchOfficialSegments();
+                                if (!segs.length) {
+                                    showToast('未获取到官方分段数据');
+                                    return;
+                                }
+                                textarea.value = buildExportJson(this.identity, getCurrentVideoTitle(), segs, {
+                                    source: 'bilibili-official'
+                                });
+                                validateAndPreview();
+                                showToast(`已载入官方分段（共 ${segs.length} 段），可编辑后应用`);
+                            }
+                        })
+                        : null,
+                    hasOfficial
+                        ? el('button', {
+                            type: 'button',
+                            className: 'bps-btn',
+                            text: '导出官方分段 JSON',
+                            title: '直接将当前视频自带的官方分段章节导出为 JSON 文件',
+                            onClick: () => this.exportOfficialJson()
+                        })
+                        : null,
                     el('button', {
                         type: 'button',
                         className: 'bps-btn',
@@ -2807,16 +3000,40 @@
             // ---- Tab 2: Current Video Segments ----
             const renderCurrentTab = () => {
                 if (!this.record || !this.record.segments?.length) {
-                    body.appendChild(
-                        el('div', { className: 'bps-empty' }, [
-                            el('div', { text: '当前视频尚未添加个人分段进度条。' }),
+                    const officialList = this.extractOfficialSegmentsFromDom();
+                    const actions = [
+                        el('button', {
+                            type: 'button',
+                            className: 'bps-btn bps-btn-primary',
+                            text: '去上传 JSON',
+                            onClick: () => switchTab('import')
+                        })
+                    ];
+                    if (officialList.length > 0) {
+                        actions.push(
                             el('button', {
                                 type: 'button',
-                                className: 'bps-btn bps-btn-primary',
-                                style: { marginTop: '12px' },
-                                text: '去上传 JSON',
-                                onClick: () => switchTab('import')
+                                className: 'bps-btn',
+                                text: `导出官方分段 JSON (${officialList.length}段)`,
+                                onClick: () => this.exportOfficialJson()
                             })
+                        );
+                    }
+                    body.appendChild(
+                        el('div', { className: 'bps-empty' }, [
+                            el('div', {
+                                text: officialList.length > 0
+                                    ? `当前视频尚未添加个人分段（检测到自带官方分段 ${officialList.length} 段，可直接导出或载入编辑）。`
+                                    : '当前视频尚未添加个人分段进度条。'
+                            }),
+                            el(
+                                'div',
+                                {
+                                    className: 'bps-toolbar',
+                                    style: { justifyContent: 'center', marginTop: '12px' }
+                                },
+                                actions
+                            )
                         ])
                     );
                     footer.appendChild(el('span', { className: 'bps-footer-hint', text: '快捷键：Alt+[ 上一段 · Alt+] 下一段' }));
