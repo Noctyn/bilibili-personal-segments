@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="bps-bg" x1="0" y1="0" x2="0" y2="128" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#28C8FF" />
+      <stop offset="55%" stop-color="#00AEEC" />
+      <stop offset="100%" stop-color="#008AC5" />
+    </linearGradient>
+    <linearGradient id="bps-pink" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#FF82A8" />
+      <stop offset="100%" stop-color="#FB7299" />
+    </linearGradient>
+  </defs>
+
+  <!-- Squircle App Badge -->
+  <rect width="128" height="128" rx="30" fill="url(#bps-bg)" />
+  <rect x="1.5" y="1.5" width="125" height="125" rx="28.5" fill="none" stroke="#FFFFFF" stroke-opacity="0.18" stroke-width="3" />
+
+  <!-- Bilibili Twin Antennae -->
+  <path d="M43 22 L54.5 35.5 M85 22 L73.5 35.5" fill="none" stroke="#FFFFFF" stroke-width="7.5" stroke-linecap="round" />
+
+  <!-- TV Screen Frame -->
+  <rect x="20" y="34" width="88" height="62" rx="16" fill="#FFFFFF" />
+
+  <!-- Center Play Triangle -->
+  <path d="M57 46.5 C57 44.6 59.1 43.4 60.7 44.4 L75.5 53.4 C77.1 54.4 77.1 56.6 75.5 57.6 L60.7 66.6 C59.1 67.6 57 66.4 57 64.5 Z" fill="url(#bps-bg)" />
+
+  <!-- Segmented Progress Bar (3 distinct chapter blocks + active pink hover lift) -->
+  <rect x="30" y="76" width="21" height="8" rx="3" fill="url(#bps-bg)" />
+  <rect x="54.5" y="74.5" width="25" height="11" rx="3.5" fill="url(#bps-pink)" />
+  <rect x="83" y="76" width="15" height="8" rx="3" fill="#BFE8F9" />
+
+  <!-- Bottom Subtle Stand Dots (TV feet hint) -->
+  <rect x="40" y="102" width="14" height="5" rx="2.5" fill="#FFFFFF" fill-opacity="0.88" />
+  <rect x="74" y="102" width="14" height="5" rx="2.5" fill="#FFFFFF" fill-opacity="0.88" />
+</svg>
